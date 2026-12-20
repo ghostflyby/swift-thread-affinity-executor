@@ -146,69 +146,17 @@ func runOnMain() async {
 
 ### Migrating between bound executors
 
-```swift
-import ThreadAffinityExecutor
-
-func migrateWorker() async throws {
-    let first = DedicatedThreadExecutor(name: "first")
-    let second = DedicatedThreadExecutor(name: "second")
-
-    // routes to `first`; actors bound to `executor` keep their binding across migrations
-    let executor = MigratingThreadExecutor(bound: first)
-
-    // jobs accepted before the cut finish on `first`; later ones run on `second`
-    try await executor.migrate(to: second)
-
-    // bound executors are borrowed: each ends through its own exit, once idle
-    await first.shutdown()
-    await second.shutdown()
-}
-```
-
-Multiple actors and migrating executors can share `first`. During migration,
-only `executor` stages incoming jobs. Other clients keep submitting to
-`first`. Its FIFO queue runs jobs accepted before the barrier first, and
-later submissions cannot jump ahead of the barrier even at higher priority.
-Other clients can still use `first` after migration, so wait for all clients
-to finish before shutting it down.
-
-This algorithm requires FIFO across priorities. A priority queue could run
-the barrier ahead of earlier work. Giving the barrier the lowest priority
-would also let a steady stream of higher-priority jobs from other clients
-delay it indefinitely.
-
-The two thread-context moments are posted as typed notifications on the
-executor's own `NotificationCenter` (a fresh one per executor by default).
-With no queue the observer runs synchronously on the bound thread and must
-not block or await; a queue delivers asynchronously and the migration does
-not wait:
+Actors stay bound to the same `MigratingThreadExecutor` when it switches
+threads. Other clients can keep using the old thread.
 
 ```swift
-let leaving = executor.addObserver(for: .leavingBoundThread) { event in
-    // old thread, after the last job accepted before the cut, before the switch
-}
-executor.addObserver(for: .enteringBoundThread, queue: myQueue) { event in
-    // delivered on myQueue; omit the queue for the new bound thread
-}
-leaving.remove()
+let executor = MigratingThreadExecutor(bound: first)
+try await executor.migrate(to: second)
 ```
 
-The center also has a type-refined observer for direct use; the
-`MigrationNotification` enum is the public identity and the underlying
-`Notification.Name` stays internal:
-
-```swift
-executor.notificationCenter.addObserver(
-    for: .leavingBoundThread, object: executor, queue: nil
-) { event in
-    // event is a MigrationEvent
-}
-```
-
-Observers registered on the executor's center with the executor as object
-are removed when it deinitializes; the executor retains their observer
-tokens until then, and removing a registration releases its handler. Capture
-the executor weakly in the handler.
+To observe the switch, use `executor.addObserver(for:queue:using:)` with
+`.leavingBoundThread` or `.enteringBoundThread`. By default, handlers run
+synchronously on the corresponding thread and must not block.
 
 ### Endpoint shapes
 
