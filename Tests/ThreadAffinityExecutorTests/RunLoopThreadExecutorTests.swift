@@ -50,6 +50,12 @@
 
   // MARK: - Thread binding
 
+  @Test func runLoopRunsJobsInFIFOOrderAcrossPriorities() async {
+    let executor = RunLoopThreadExecutor(name: "tae-priority")
+    await checkFIFOAcrossPriorities(on: executor)
+    await executor.shutdown()
+  }
+
   /// Many consecutive jobs always read the same TID,
   /// which is the executor's published one.
   @Test func runLoopJobsRunOnBoundThread() async throws {

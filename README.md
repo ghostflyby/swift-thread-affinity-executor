@@ -92,12 +92,8 @@ actor Heartbeat {
     }
 }
 
-func runHeartbeat() async {
-    let executor = RunLoopThreadExecutor(name: "run-loop-worker")
+func startHeartbeat(on executor: RunLoopThreadExecutor) async {
     await Heartbeat(executor: executor).schedule()
-
-    // after quiescence:
-    await executor.shutdown()
 }
 ```
 
@@ -150,8 +146,12 @@ Actors stay bound to the same `MigratingThreadExecutor` when it switches
 threads. Other clients can keep using the old thread.
 
 ```swift
-let executor = MigratingThreadExecutor(bound: first)
-try await executor.migrate(to: second)
+import ThreadAffinityExecutor
+
+func example(from first: any ThreadBoundExecutor, to second: any ThreadBoundExecutor) async throws {
+    let executor = MigratingThreadExecutor(bound: first)
+    try await executor.migrate(to: second)
+}
 ```
 
 To observe the switch, use `executor.addObserver(for:queue:using:)` with

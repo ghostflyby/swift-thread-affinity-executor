@@ -98,3 +98,58 @@ actor TestWorker {
     body()
   }
 }
+
+/// Observe acceptance and priority without changing the worker's queue.
+private final class SubmissionProbe: ThreadBoundExecutor {
+  let target: any ThreadBoundExecutor
+  let accepted = DispatchSemaphore(value: 0)
+  let priorities = TestBox<[UInt8]>([])
+
+  init(_ target: any ThreadBoundExecutor) {
+    self.target = target
+  }
+
+  var threadID: ThreadID { target.threadID }
+
+  func enqueue(_ job: consuming ExecutorJob) {
+    let priority = job.priority.rawValue
+    target.enqueue(job)
+    priorities.with { $0.append(priority) }
+    accepted.signal()
+  }
+}
+
+func checkFIFOAcrossPriorities(on executor: any ThreadBoundExecutor) async {
+  let probe = SubmissionProbe(executor)
+  let started = DispatchSemaphore(value: 0)
+  let release = DispatchSemaphore(value: 0)
+  let order = TestBox<[String]>([])
+
+  // Hold the worker until both jobs are pending. Wait for each enqueue
+  // before creating the next task so scheduling cannot invert submission.
+  let completed = DispatchSemaphore(value: 0)
+  Task.detached {
+    await TestWorker(executor).run {
+      started.signal()
+      release.wait()
+    }
+  }
+  await waitForSignal(started, timeout: 30, "worker did not start")
+  for (priority, label) in [(TaskPriority.background, "low"), (.high, "high")] {
+    Task.detached(priority: priority) {
+      await TestWorker(probe).run {
+        order.with { $0.append(label) }
+        completed.signal()
+      }
+    }
+    await waitForSignal(probe.accepted, timeout: 30, "job not accepted")
+  }
+  release.signal()
+  for _ in 0..<2 {
+    guard await waitForSignal(completed, timeout: 30, "queued job did not run") else { return }
+  }
+
+  let priorities = probe.priorities.get()
+  #expect(priorities.count == 2 && priorities[0] < priorities[1])
+  #expect(order.get() == ["low", "high"])
+}

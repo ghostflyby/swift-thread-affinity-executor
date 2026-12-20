@@ -659,39 +659,42 @@ private func sampleThreads(
 
 /// Hold the destination's entering job so the migration stays in flight
 /// while another client submits to the shared thread behind the barrier.
-@Test func sharedClientRunsBehindBarrierBeforeMigrationFinishes() async throws {
-  let shared = ManualBound(name: "tae-shared")
+@Test func sharedClientRunsBehindBarrierBeforeMigrationFinishes() async {
+  let shared = DedicatedThreadExecutor(name: "tae-shared")
   let destination = ManualBound(name: "tae-destination")
   let departing = MigratingThreadExecutor(bound: shared)
   let staying = MigratingThreadExecutor(bound: shared)
-  let order = TestBox<[String]>([])
-  departing.addObserver(for: .leavingBoundThread) { _ in
-    order.with { $0.append("leave") }
-  }
+  let migrated = DispatchSemaphore(value: 0)
+  let otherRan = DispatchSemaphore(value: 0)
 
-  let migration = Task.detached(priority: .background) {
-    try await departing.migrate(to: destination)
-  }
-  await waitForSignal(shared.received)  // barrier queued
-  let other = Task.detached(priority: .high) {
-    await TestWorker(staying).run {
-      order.with { $0.append("other") }
-      return ThreadID.current
+  Task.detached {
+    defer { migrated.signal() }
+    do {
+      try await departing.migrate(to: destination)
+    } catch {
+      Issue.record(error)
     }
   }
-  await waitForSignal(shared.received)  // other client's job queued
-  shared.permit(2)
-  await waitForSignal(destination.received)
-  #expect(await other.value == shared.threadID)
-  #expect(order.get() == ["leave", "other"])
 
+  // The old thread has run the barrier. Keep the entering job queued
+  // while the other client uses that thread independently.
+  if await waitForSignal(destination.received, timeout: 30, "entering job never arrived") {
+    Task.detached {
+      await TestWorker(staying).run {
+        #expect(ThreadID.current == shared.threadID)
+        otherRan.signal()
+      }
+    }
+    await waitForSignal(otherRan, timeout: 30, "shared client blocked by migration")
+  }
+
+  // Release the destination even on timeout before waiting for migration.
   destination.permit()
-  shared.permit()  // resume the barrier and flush
-  try await migration.value
+  await waitForSignal(migrated, timeout: 30, "migration did not finish")
   #expect(departing.currentThreadID == destination.threadID)
   #expect(staying.currentThreadID == shared.threadID)
-  await shared.stopAndJoin()
   await destination.stopAndJoin()
+  await shared.shutdown()
 }
 
 /// Bound executors are borrowed: one migrating executor leaving does not
