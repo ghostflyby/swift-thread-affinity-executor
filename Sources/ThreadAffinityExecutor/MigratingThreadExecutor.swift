@@ -59,9 +59,12 @@ public enum MigrationError: Error, Sendable, Equatable {
 /// NotificationCenter promises neither observer order nor a registration
 /// snapshot.
 ///
-/// **Bound executors are borrowed.** A bound executor may serve other
-/// clients before, during and after; a migration neither ends it nor
-/// changes how it runs. Ending it stays with its holder.
+/// **Sharing a bound executor.** Only this instance stages submissions.
+/// Other clients keep submitting to the old bound executor. Jobs it accepts
+/// before the barrier delay the switch. Jobs accepted after the barrier
+/// cannot overtake it, even at higher priority, but may run before the
+/// barrier resumes to flush staged jobs. The holder remains responsible
+/// for keeping both bound executors alive and servicing their queues.
 ///
 /// **Contract on the bound executors.** They must run jobs in acceptance
 /// order (the barrier is a job), keep running the jobs they accepted, and
@@ -167,9 +170,9 @@ public final class MigratingThreadExecutor: ThreadAffinityExecutor {
     }
   }
 
-  /// Migrates to `newBound`. Returns once every job routed to the old bound
-  /// executor completed and the staged jobs were released, so jobs enqueued
-  /// after the return run on `newBound`'s thread.
+  /// Migrates to `newBound`. Returns once this instance's pre-cut jobs have
+  /// completed and its staged jobs have been submitted to the new bound
+  /// executor. Other clients may still have jobs on the old bound executor.
   ///
   /// An actor bound to this executor can await migration and resume on
   /// the new thread. A detached task submits the barrier independently.
@@ -188,8 +191,10 @@ public final class MigratingThreadExecutor: ThreadAffinityExecutor {
       routing.staged = []
       return routing.target
     }
-    // Start outside actor isolation so even a caller on the old bound
-    // must enqueue a fresh barrier behind all previously accepted jobs.
+    // Only our routing is paused. Other clients can still enqueue on
+    // oldBound. Start outside actor isolation to force a fresh barrier
+    // whose position is determined by FIFO acceptance order, regardless
+    // of the priority of the task awaiting its value.
     await Task.detached {
       await self.releaseStagedJobs(on: MigrationSite(oldBound), to: newBound)
     }.value

@@ -165,6 +165,18 @@ func migrateWorker() async throws {
 }
 ```
 
+Multiple actors and migrating executors can share `first`. During migration,
+only `executor` stages incoming jobs. Other clients keep submitting to
+`first`. Its FIFO queue runs jobs accepted before the barrier first, and
+later submissions cannot jump ahead of the barrier even at higher priority.
+Other clients can still use `first` after migration, so wait for all clients
+to finish before shutting it down.
+
+This algorithm requires FIFO across priorities. A priority queue could run
+the barrier ahead of earlier work. Giving the barrier the lowest priority
+would also let a steady stream of higher-priority jobs from other clients
+delay it indefinitely.
+
 The two thread-context moments are posted as typed notifications on the
 executor's own `NotificationCenter` (a fresh one per executor by default).
 With no queue the observer runs synchronously on the bound thread and must

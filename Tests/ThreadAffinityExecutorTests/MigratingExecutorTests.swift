@@ -657,6 +657,43 @@ private func sampleThreads(
   await newBound.shutdown()
 }
 
+/// Hold the destination's entering job so the migration stays in flight
+/// while another client submits to the shared thread behind the barrier.
+@Test func sharedClientRunsBehindBarrierBeforeMigrationFinishes() async throws {
+  let shared = ManualBound(name: "tae-shared")
+  let destination = ManualBound(name: "tae-destination")
+  let departing = MigratingThreadExecutor(bound: shared)
+  let staying = MigratingThreadExecutor(bound: shared)
+  let order = TestBox<[String]>([])
+  departing.addObserver(for: .leavingBoundThread) { _ in
+    order.with { $0.append("leave") }
+  }
+
+  let migration = Task.detached(priority: .background) {
+    try await departing.migrate(to: destination)
+  }
+  await waitForSignal(shared.received)  // barrier queued
+  let other = Task.detached(priority: .high) {
+    await TestWorker(staying).run {
+      order.with { $0.append("other") }
+      return ThreadID.current
+    }
+  }
+  await waitForSignal(shared.received)  // other client's job queued
+  shared.permit(2)
+  await waitForSignal(destination.received)
+  #expect(await other.value == shared.threadID)
+  #expect(order.get() == ["leave", "other"])
+
+  destination.permit()
+  shared.permit()  // resume the barrier and flush
+  try await migration.value
+  #expect(departing.currentThreadID == destination.threadID)
+  #expect(staying.currentThreadID == shared.threadID)
+  await shared.stopAndJoin()
+  await destination.stopAndJoin()
+}
+
 /// Bound executors are borrowed: one migrating executor leaving does not
 /// disturb another on the same bound executor, and two can converge on one.
 @Test func migrationLeavesTheOldBoundExecutorServing() async throws {
