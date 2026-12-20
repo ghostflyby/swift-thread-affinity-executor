@@ -28,6 +28,7 @@
     let executor = RunLoopThreadExecutor(name: "tae-runloop-capability")
     let servicing: any RunLoopServicingExecutor = executor
     #expect(servicing.threadID == executor.threadID)
+    #expect(!(servicing is any TaskExecutor))
     executor.shutdown()
   }
 
@@ -49,22 +50,26 @@
 
   // MARK: - Thread binding
 
+  @Test func runLoopRunsJobsInFIFOOrderAcrossPriorities() async {
+    let executor = RunLoopThreadExecutor(name: "tae-priority")
+    await checkFIFOAcrossPriorities(on: executor)
+    await executor.shutdown()
+  }
+
   /// Many consecutive jobs always read the same TID,
   /// which is the executor's published one.
   @Test func runLoopJobsRunOnBoundThread() async throws {
     let executor = RunLoopThreadExecutor(name: "tae-runloop-binding")
 
-    let observed: [ThreadID] = try await withTaskExecutorPreference(executor) {
-      try await withThrowingTaskGroup(of: ThreadID.self) { group in
-        for _ in 0..<200 {
-          group.addTask { ThreadID.current }
-        }
-        var collected: [ThreadID] = []
-        for try await tid in group {
-          collected.append(tid)
-        }
-        return collected
+    let observed: [ThreadID] = try await withThrowingTaskGroup(of: ThreadID.self) { group in
+      for _ in 0..<200 {
+        group.addTask { await TestWorker(executor).run { ThreadID.current } }
       }
+      var collected: [ThreadID] = []
+      for try await tid in group {
+        collected.append(tid)
+      }
+      return collected
     }
 
     #expect(observed.count == 200)
@@ -84,7 +89,7 @@
   /// On the bound thread the check is positive and thread-based.
   @Test func runLoopIsolationCheckIsPositiveOnBoundThread() async {
     let executor = RunLoopThreadExecutor(name: "tae-runloop-positive")
-    let positive = await withTaskExecutorPreference(executor) {
+    let positive = await TestWorker(executor).run {
       executor.isIsolatingCurrentContext()
     }
     #expect(positive == true)
@@ -98,14 +103,12 @@
     let counter = ThreadSafeCounter()
     let threadsSeen = TestBox<Set<ThreadID>>([])
 
-    _ = await withTaskExecutorPreference(executor) {
-      await withTaskGroup(of: Void.self) { group in
-        for _ in 0..<8 {
-          group.addTask {
-            for _ in 0..<250 {
-              counter.increment(recording: threadsSeen)
-              await Task.yield()
-            }
+    await withTaskGroup(of: Void.self) { group in
+      for _ in 0..<8 {
+        group.addTask {
+          for _ in 0..<250 {
+            await TestWorker(executor).run { counter.increment(recording: threadsSeen) }
+            await Task.yield()
           }
         }
       }
@@ -125,7 +128,7 @@
     let fired = DispatchSemaphore(value: 0)
     let timerThread = TestBox<ThreadID?>(nil)
 
-    _ = await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       let timer = Timer(timeInterval: 0.01, repeats: false) { _ in
         timerThread.set(ThreadID.current)
         fired.signal()
@@ -145,11 +148,11 @@
     let timerFired = DispatchSemaphore(value: 0)
     let jobRan = DispatchSemaphore(value: 0)
 
-    _ = await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       let timer = Timer(timeInterval: 0.01, repeats: false) { _ in
         timerFired.signal()
         Task {
-          await withTaskExecutorPreference(executor) {
+          await TestWorker(executor).run {
             jobRan.signal()
           }
         }
@@ -169,16 +172,16 @@
     let firstDone = DispatchSemaphore(value: 0)
     let secondDone = DispatchSemaphore(value: 0)
 
-    _ = await withTaskExecutorPreference(executor) {
-      firstDone.signal()
+    await TestWorker(executor).run {
+      _ = firstDone.signal()
     }
     await waitForSignal(firstDone, timeout: runLoopTestWaitTimeout, "first job did not run")
 
     // Let the worker re-enter the run loop and sleep.
     try? await Task.sleep(for: .milliseconds(20))
 
-    _ = await withTaskExecutorPreference(executor) {
-      secondDone.signal()
+    await TestWorker(executor).run {
+      _ = secondDone.signal()
     }
     await waitForSignal(secondDone, timeout: runLoopTestWaitTimeout, "queued job did not wake")
     await executor.shutdown()
@@ -196,7 +199,7 @@
     let firedAt = TestBox<Int?>(nil)
 
     let blocker = Task {
-      await withTaskExecutorPreference(executor) {
+      await TestWorker(executor).run {
         let timer = Timer(fire: Date(), interval: 0, repeats: false) { _ in
           firedAt.set(counter.value)
           timerFired.signal()
@@ -213,9 +216,7 @@
     for _ in 0..<200 {
       jobs.append(
         Task {
-          await withTaskExecutorPreference(executor) {
-            counter.increment(recording: threadsSeen)
-          }
+          await TestWorker(executor).run { counter.increment(recording: threadsSeen) }
         }
       )
     }
@@ -252,7 +253,7 @@
     let gateStarted = DispatchSemaphore(value: 0)
     let gate = DispatchSemaphore(value: 0)
     let blocker = Task {
-      await withTaskExecutorPreference(executor) {
+      await TestWorker(executor).run {
         gateStarted.signal()
         blockingWait(gate)
       }
@@ -268,7 +269,7 @@
     for _ in 0..<submitted {
       jobs.append(
         Task {
-          await withTaskExecutorPreference(executor) {}
+          await TestWorker(executor).run {}
         })
     }
 
@@ -305,8 +306,8 @@
     }
 
     let first = Task {
-      await withTaskExecutorPreference(executor) {
-        firstRan.signal()
+      await TestWorker(executor).run {
+        _ = firstRan.signal()
       }
     }
     await waitForSignal(
@@ -325,8 +326,8 @@
     }
 
     let second = Task {
-      await withTaskExecutorPreference(executor) {
-        secondRan.signal()
+      await TestWorker(executor).run {
+        _ = secondRan.signal()
       }
     }
     await waitForSignal(
@@ -360,7 +361,7 @@
     let secondRan = TestBox(false)
 
     let first = Task {
-      await withTaskExecutorPreference(executor) {
+      await TestWorker(executor).run {
         nestedStarted.signal()
         // The outer deadline is a safety net only; the test releases the
         // pump well before it. Keeping it longer than the enqueue-wait
@@ -376,7 +377,7 @@
     await waitForSignal(nestedStarted, timeout: runLoopTestWaitTimeout, "nested loop did not start")
 
     let second = Task {
-      await withTaskExecutorPreference(executor) {
+      await TestWorker(executor).run {
         secondRan.set(true)
       }
     }
@@ -409,7 +410,7 @@
     let callbackStarted = DispatchSemaphore(value: 0)
     let callbackFinished = DispatchSemaphore(value: 0)
 
-    _ = await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       let timer = Timer(timeInterval: 0.01, repeats: false) { _ in
         callbackStarted.signal()
         // Pump until shutdown closes the queue, so the close necessarily
@@ -455,14 +456,12 @@
     let counter = ThreadSafeCounter()
     let threadsSeen = TestBox<Set<ThreadID>>([])
 
-    _ = await withTaskExecutorPreference(executor) {
-      await withTaskGroup(of: Void.self) { group in
-        for _ in 0..<4 {
-          group.addTask {
-            for _ in 0..<50 {
-              counter.increment(recording: threadsSeen)
-              await Task.yield()
-            }
+    await withTaskGroup(of: Void.self) { group in
+      for _ in 0..<4 {
+        group.addTask {
+          for _ in 0..<50 {
+            await TestWorker(executor).run { counter.increment(recording: threadsSeen) }
+            await Task.yield()
           }
         }
       }
@@ -481,7 +480,7 @@
     let jobStarted = DispatchSemaphore(value: 0)
     let jobRelease = DispatchSemaphore(value: 0)
     let job = Task {
-      await withTaskExecutorPreference(executor) {
+      await TestWorker(executor).run {
         jobStarted.signal()
         blockingWait(jobRelease)
       }

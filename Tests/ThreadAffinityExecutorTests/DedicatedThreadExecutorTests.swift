@@ -39,22 +39,26 @@ import Testing
 
 // MARK: - Thread binding
 
+@Test func dedicatedRunsJobsInFIFOOrderAcrossPriorities() async {
+  let executor = DedicatedThreadExecutor(name: "tae-priority")
+  await checkFIFOAcrossPriorities(on: executor)
+  await executor.shutdown()
+}
+
 /// Many consecutive jobs always read the same TID,
 /// which is the executor's published one.
 @Test func jobsRunOnBoundThread() async throws {
   let executor = DedicatedThreadExecutor(name: "tae-binding")
 
-  let observed: [ThreadID] = try await withTaskExecutorPreference(executor) {
-    try await withThrowingTaskGroup(of: ThreadID.self) { group in
-      for _ in 0..<200 {
-        group.addTask { ThreadID.current }
-      }
-      var collected: [ThreadID] = []
-      for try await tid in group {
-        collected.append(tid)
-      }
-      return collected
+  let observed: [ThreadID] = try await withThrowingTaskGroup(of: ThreadID.self) { group in
+    for _ in 0..<200 {
+      group.addTask { await TestWorker(executor).run { ThreadID.current } }
     }
+    var collected: [ThreadID] = []
+    for try await tid in group {
+      collected.append(tid)
+    }
+    return collected
   }
 
   #expect(observed.count == 200)
@@ -69,14 +73,12 @@ import Testing
   let counter = ThreadSafeCounter()
   let threadsSeen = TestBox<Set<ThreadID>>([])
 
-  await withTaskExecutorPreference(executor) {
-    await withTaskGroup(of: Void.self) { group in
-      for _ in 0..<8 {
-        group.addTask {
-          for _ in 0..<250 {
-            counter.increment(recording: threadsSeen)
-            await Task.yield()
-          }
+  await withTaskGroup(of: Void.self) { group in
+    for _ in 0..<8 {
+      group.addTask {
+        for _ in 0..<250 {
+          await TestWorker(executor).run { counter.increment(recording: threadsSeen) }
+          await Task.yield()
         }
       }
     }
@@ -101,7 +103,7 @@ import Testing
 @Test func isolationCheckIsPositiveOnBoundThread() async {
   let executor = DedicatedThreadExecutor(name: "tae-positive")
 
-  let positive = await withTaskExecutorPreference(executor) {
+  let positive = await TestWorker(executor).run {
     executor.isIsolatingCurrentContext()
   }
 
@@ -115,14 +117,14 @@ import Testing
   let executor = DedicatedThreadExecutor(name: "tae-drain")
   let counter = ThreadSafeCounter()
 
-  await withTaskExecutorPreference(executor) {
-    await withTaskGroup(of: Void.self) { group in
-      for _ in 0..<4 {
-        group.addTask {
-          for _ in 0..<50 {
+  await withTaskGroup(of: Void.self) { group in
+    for _ in 0..<4 {
+      group.addTask {
+        for _ in 0..<50 {
+          await TestWorker(executor).run {
             counter.increment(recording: TestBox<Set<ThreadID>>([]))
-            await Task.yield()
           }
+          await Task.yield()
         }
       }
     }
@@ -141,7 +143,7 @@ import Testing
   let jobStarted = DispatchSemaphore(value: 0)
   let jobRelease = DispatchSemaphore(value: 0)
   let job = Task {
-    await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       jobStarted.signal()
       blockingWait(jobRelease)
     }
@@ -173,7 +175,7 @@ import Testing
   let jobStarted = DispatchSemaphore(value: 0)
   let jobRelease = DispatchSemaphore(value: 0)
   let job = Task {
-    await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       jobStarted.signal()
       blockingWait(jobRelease)
     }
@@ -219,7 +221,7 @@ private func blockingWait(_ semaphore: DispatchSemaphore) {
     let order = TestBox<[String]>([])
     let executor = DedicatedThreadExecutor(name: "tae-autorelease")
 
-    await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       let probe = AutoreleaseProbe {
         order.with { $0.append("deinit") }
       }
@@ -229,7 +231,7 @@ private func blockingWait(_ semaphore: DispatchSemaphore) {
       _ = Unmanaged.passRetained(probe).autorelease()
       order.with { $0.append("first") }
     }
-    await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       order.with { $0.append("second") }
     }
     await executor.shutdown()

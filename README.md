@@ -10,7 +10,7 @@ Thread-affinity executors for Swift Concurrency: at any moment, every job accept
 | `LinkedQueue` (in `BlockingQueue`) | Unbounded MPSC queue; `split(.mpsc)` (cloneable producer) or `split(.spsc)` (move-only producer) | ✅ |
 | `ThreadID` | Cross-platform OS thread ID value type | ✅ |
 | `ThreadAffinityExecutor` | Common protocol of the executor families: jobs run on one known OS thread at any moment (`currentThreadID`) | ✅ |
-| `ThreadBoundExecutor` | `ThreadAffinityExecutor` bound to one OS thread for its whole lifetime (`SerialExecutor + TaskExecutor`) | ✅ |
+| `ThreadBoundExecutor` | `ThreadAffinityExecutor` bound to one OS thread for its whole lifetime (`SerialExecutor`) | ✅ |
 | `RunLoopServicingExecutor` | Refines `ThreadBoundExecutor`: the bound thread also services a run loop | ✅ |
 | `DedicatedThreadExecutor` | Dedicated OS thread | ✅ |
 | `RunLoopThreadExecutor` | Dedicated OS thread whose idle wait is a `CFRunLoop`; jobs arrive through a run-loop source (CoreFoundation + Dispatch platforms) | ✅ |
@@ -24,18 +24,20 @@ Thread-affinity executors for Swift Concurrency: at any moment, every job accept
 
 ## Quick start
 
+These executors provide actor isolation through `SerialExecutor`. To migrate
+from `withTaskExecutorPreference`, move thread-affine work into an actor
+bound to the executor. Child tasks must call the actor to access that thread.
+
 ### Dedicated thread
 
 ```swift
 import ThreadAffinityExecutor
 
-let executor = DedicatedThreadExecutor(name: "worker")
-
 actor Counter {
-    nonisolated let executor: DedicatedThreadExecutor
+    nonisolated let executor: any ThreadAffinityExecutor
     private var value = 0
 
-    init(executor: DedicatedThreadExecutor) { self.executor = executor }
+    init(executor: any ThreadAffinityExecutor) { self.executor = executor }
 
     nonisolated var unownedExecutor: UnownedSerialExecutor {
         executor.asUnownedSerialExecutor()
@@ -47,12 +49,15 @@ actor Counter {
     }
 }
 
-let counter = Counter(executor: executor)
-print(await counter.next()) // runs on the dedicated thread
+func runCounter() async {
+    let executor = DedicatedThreadExecutor(name: "worker")
+    let counter = Counter(executor: executor)
+    print(await counter.next()) // runs on the dedicated thread
 
-// after quiescence:
-await executor.shutdown() // suspends until the queue drained and sealed; idempotent; never await on the bound thread
-// the synchronous shutdown() blocks instead, for synchronous contexts
+    // after quiescence:
+    await executor.shutdown() // suspends until the queue drained and sealed; idempotent; never await on the bound thread
+    // the synchronous shutdown() blocks instead, for synchronous contexts
+}
 ```
 
 ### Dedicated thread with a run loop
@@ -70,23 +75,26 @@ batches; the loop is serviced in the default mode.
 import Foundation
 import ThreadAffinityExecutor
 
-// `RunLoop.current` is synchronous-only; schedule from a sync helper.
-func scheduleHeartbeat() {
-    let timer = Timer(timeInterval: 0.1, repeats: true) { _ in
-        // Runs on the bound thread, between jobs.
+actor Heartbeat {
+    nonisolated let executor: any RunLoopServicingExecutor
+
+    init(executor: any RunLoopServicingExecutor) { self.executor = executor }
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        executor.asUnownedSerialExecutor()
     }
-    RunLoop.current.add(timer, forMode: .default)
+
+    func schedule() {
+        let timer = Timer(timeInterval: 0.1, repeats: true) { _ in
+            // Runs on the bound thread, between jobs.
+        }
+        RunLoop.current.add(timer, forMode: .default)
+    }
 }
 
-let executor = RunLoopThreadExecutor(name: "run-loop-worker")
-
-await withTaskExecutorPreference(executor) {
-    // On the bound thread: the same run loop the executor services.
-    scheduleHeartbeat()
+func startHeartbeat(on executor: RunLoopThreadExecutor) async {
+    await Heartbeat(executor: executor).schedule()
 }
-
-// after quiescence:
-await executor.shutdown()
 ```
 
 A job must not block waiting for work that only the bound run loop can
@@ -101,9 +109,9 @@ so main-run-loop APIs are unaffected.
 requires a run loop takes `any RunLoopServicingExecutor`, while plain thread
 affinity stays `any ThreadBoundExecutor`. `RunLoopThreadExecutor` conforms;
 `mainRunLoopExecutor` returns a `RunLoopServicingExecutor` view after
-requiring the main run loop to be running. `DedicatedThreadExecutor` and
-`MigratingThreadExecutor` conform only to `ThreadBoundExecutor` — a
-migration may switch to a bound executor without a run loop.
+requiring the main run loop to be running. `DedicatedThreadExecutor` conforms to
+`ThreadBoundExecutor`. `MigratingThreadExecutor` conforms to
+`ThreadAffinityExecutor` because its thread may change.
 `RunLoopThreadExecutor` requires CoreFoundation and Dispatch;
 `MainThreadExecutor` requires CoreFoundation and Dispatch.
 
@@ -125,62 +133,30 @@ A job must not pump the main run loop: a nested main loop drains the main
 queue and can run another job reentrantly.
 
 ```swift
-let executor = mainThreadExecutor
-
-await withTaskExecutorPreference(executor) {
-    // Main thread.
+func runOnMain() async {
+    // Reuse the Counter actor above.
+    let counter = Counter(executor: mainThreadExecutor)
+    print(await counter.next())
 }
 ```
 
 ### Migrating between bound executors
 
-```swift
-let first = DedicatedThreadExecutor(name: "first")
-let second = DedicatedThreadExecutor(name: "second")
-
-// routes to `first`; actors bound to `executor` keep their binding across migrations
-let executor = MigratingThreadExecutor(bound: first)
-
-// jobs accepted before the cut finish on `first`; later ones run on `second`
-try await executor.migrate(to: second)
-
-// bound executors are borrowed: each ends through its own exit, once idle
-await first.shutdown()
-await second.shutdown()
-```
-
-The two thread-context moments are posted as typed notifications on the
-executor's own `NotificationCenter` (a fresh one per executor by default).
-With no queue the observer runs synchronously on the bound thread and must
-not block or await; a queue delivers asynchronously and the migration does
-not wait:
+Actors stay bound to the same `MigratingThreadExecutor` when it switches
+threads. Other clients can keep using the old thread.
 
 ```swift
-let leaving = executor.addObserver(for: .leavingBoundThread) { event in
-    // old thread, after the last job accepted before the cut, before the switch
-}
-executor.addObserver(for: .enteringBoundThread, queue: myQueue) { event in
-    // delivered on myQueue; omit the queue for the new bound thread
-}
-leaving.remove()
-```
+import ThreadAffinityExecutor
 
-The center also has a type-refined observer for direct use; the
-`MigrationNotification` enum is the public identity and the underlying
-`Notification.Name` stays internal:
-
-```swift
-executor.notificationCenter.addObserver(
-    for: .leavingBoundThread, object: executor, queue: nil
-) { event in
-    // event is a MigrationEvent
+func example(from first: any ThreadBoundExecutor, to second: any ThreadBoundExecutor) async throws {
+    let executor = MigratingThreadExecutor(bound: first)
+    try await executor.migrate(to: second)
 }
 ```
 
-Observers registered on the executor's center with the executor as object
-are removed when it deinitializes; the executor retains their observer
-tokens until then, and removing a registration releases its handler. Capture
-the executor weakly in the handler.
+To observe the switch, use `executor.addObserver(for:queue:using:)` with
+`.leavingBoundThread` or `.enteringBoundThread`. By default, handlers run
+synchronously on the corresponding thread and must not block.
 
 ### Endpoint shapes
 

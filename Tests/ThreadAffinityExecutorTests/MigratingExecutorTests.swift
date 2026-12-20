@@ -124,6 +124,22 @@ private actor MigrationCounter {
     self.executor = executor
   }
 
+  func move(to target: any ThreadBoundExecutor, recording threads: TestBox<[ThreadID]>) async throws
+  {
+    threads.with { $0.append(ThreadID.current) }
+    try await executor.migrate(to: target)
+    threads.with { $0.append(ThreadID.current) }
+  }
+
+  func pause(
+    gate: DispatchSemaphore, running: DispatchSemaphore, recording threads: TestBox<[ThreadID]>
+  ) async {
+    threads.with { $0.append(ThreadID.current) }
+    running.signal()
+    await waitForSignal(gate)
+    threads.with { $0.append(ThreadID.current) }
+  }
+
   func next() -> Int {
     value += 1
     return value
@@ -172,19 +188,6 @@ private func blockingWait(_ semaphore: DispatchSemaphore) {
   semaphore.wait()
 }
 
-/// The body of an `async let` child: records its thread, signals that it is
-/// running, waits for the gate, and records the thread again.
-private func recordAcross(
-  gate: DispatchSemaphore,
-  running: DispatchSemaphore,
-  threads: TestBox<[ThreadID]>
-) async {
-  threads.with { $0.append(ThreadID.current) }
-  running.signal()
-  await waitForSignal(gate)
-  threads.with { $0.append(ThreadID.current) }
-}
-
 /// Runs `count` jobs on `executor`; the threads they ran on.
 private func sampleThreads(
   _ executor: MigratingThreadExecutor,
@@ -193,7 +196,7 @@ private func sampleThreads(
   await withTaskGroup(of: ThreadID.self) { group in
     for _ in 0..<count {
       group.addTask {
-        await withTaskExecutorPreference(executor) {
+        await TestWorker(executor).run {
           ThreadID.current
         }
       }
@@ -247,7 +250,7 @@ private func sampleThreads(
 
   func report() -> Task<ThreadID, Never> {
     Task {
-      await withTaskExecutorPreference(executor) {
+      await TestWorker(executor).run {
         ThreadID.current
       }
     }
@@ -325,7 +328,7 @@ private func sampleThreads(
   await third.shutdown()
 }
 
-/// Awaiting `migrate` from a task bound to the executor is safe: the
+/// Awaiting `migrate` from an actor bound to the executor is safe: the
 /// caller resumes on the new bound thread, behind the released jobs.
 @Test func migrateAwaitedFromOnExecutorContextResumesOnTheNewThread() async throws {
   let first = DedicatedThreadExecutor(name: "tae-migrate-first")
@@ -333,11 +336,7 @@ private func sampleThreads(
   let executor = MigratingThreadExecutor(bound: first)
   let threads = TestBox<[ThreadID]>([])
 
-  try await withTaskExecutorPreference(executor) {
-    threads.with { $0.append(ThreadID.current) }
-    try await executor.migrate(to: second)
-    threads.with { $0.append(ThreadID.current) }
-  }
+  try await MigrationCounter(executor: executor).move(to: second, recording: threads)
 
   #expect(threads.get() == [first.threadID, second.threadID])
 
@@ -374,20 +373,20 @@ private func sampleThreads(
   let executor = MigratingThreadExecutor(bound: first)
   let counter = MigrationCounter(executor: executor)
 
-  let viaMigrating = await withTaskExecutorPreference(executor) {
+  let viaMigrating = await TestWorker(executor).run {
     nextAssumingIsolated(counter)
   }
   #expect(viaMigrating == 1)
 
   // Straight onto the bound executor: a different identity, same thread.
-  let viaBound = await withTaskExecutorPreference(first) {
+  let viaBound = await TestWorker(first).run {
     nextAssumingIsolated(counter)
   }
   #expect(viaBound == 2)
 
   try await executor.migrate(to: second)
 
-  let viaNewBound = await withTaskExecutorPreference(second) {
+  let viaNewBound = await TestWorker(second).run {
     nextAssumingIsolated(counter)
   }
   #expect(viaNewBound == 3)
@@ -404,7 +403,7 @@ private func sampleThreads(
   let executor = MigratingThreadExecutor(bound: first)
 
   #expect(executor.isIsolatingCurrentContext() == false)
-  let onFirst = await withTaskExecutorPreference(executor) {
+  let onFirst = await TestWorker(executor).run {
     executor.isIsolatingCurrentContext()
   }
   #expect(onFirst == true)
@@ -412,7 +411,7 @@ private func sampleThreads(
   try await executor.migrate(to: second)
 
   #expect(executor.isIsolatingCurrentContext() == false)
-  let onSecond = await withTaskExecutorPreference(executor) {
+  let onSecond = await TestWorker(executor).run {
     executor.isIsolatingCurrentContext()
   }
   #expect(onSecond == true)
@@ -421,8 +420,8 @@ private func sampleThreads(
   await second.shutdown()
 }
 
-/// A task suspended when the cut passes resumes on the new bound thread.
-@Test func tasksSuspendedAcrossTheCutResumeOnTheNewThread() async throws {
+/// An actor method suspended when the cut passes resumes on the new bound thread.
+@Test func actorMethodSuspendedAcrossTheCutResumesOnTheNewThread() async throws {
   let first = DedicatedThreadExecutor(name: "tae-migrate-first")
   let second = DedicatedThreadExecutor(name: "tae-migrate-second")
   let executor = MigratingThreadExecutor(bound: first)
@@ -431,12 +430,8 @@ private func sampleThreads(
 
   let running = DispatchSemaphore(value: 0)
   let suspended = Task {
-    await withTaskExecutorPreference(executor) {
-      threads.with { $0.append(ThreadID.current) }
-      running.signal()
-      await waitForSignal(gate)
-      threads.with { $0.append(ThreadID.current) }
-    }
+    await MigrationCounter(executor: executor).pause(
+      gate: gate, running: running, recording: threads)
   }
   await waitForSignal(running)
 
@@ -450,11 +445,8 @@ private func sampleThreads(
   await second.shutdown()
 }
 
-/// Structured child tasks inherit the executor they were created under and
-/// follow a migration: started before the cut, resumed after it. So does an
-/// unstructured task spawned from actor-isolated code whose body uses the
-/// actor — it is an actor job and takes the actor's executor.
-@Test func structuredChildrenAndActorSpawnedTasksFollowMigration() async throws {
+/// An unstructured task that uses actor state follows the actor.
+@Test func actorSpawnedTasksFollowMigration() async throws {
   let first = DedicatedThreadExecutor(name: "tae-migrate-first")
   let second = DedicatedThreadExecutor(name: "tae-migrate-second")
   let executor = MigratingThreadExecutor(bound: first)
@@ -465,126 +457,30 @@ private func sampleThreads(
   let threads = TestBox<[ThreadID]>([])
   let created = 8
 
-  let parent = Task {
-    await withTaskExecutorPreference(executor) {
-      await withTaskGroup(of: Void.self) { group in
-        for _ in 0..<created {
-          group.addTask {
-            threads.with { $0.append(ThreadID.current) }
-            running.signal()
-            await waitForSignal(gate)
-            threads.with { $0.append(ThreadID.current) }
-            done.signal()
-          }
-        }
-      }
-    }
-  }
   for _ in 0..<created {
     await counter.spawnFollower(gate: gate, running: running, done: done, threads: threads)
   }
-  for _ in 0..<(2 * created) {
+  for _ in 0..<created {
     await waitForSignal(running)
   }
 
   try await executor.migrate(to: second)
-  for _ in 0..<(2 * created) {
+  for _ in 0..<created {
     gate.signal()
   }
-  await parent.value
-  for _ in 0..<(2 * created) {
+  for _ in 0..<created {
     await waitForSignal(done)
   }
 
-  let before = Array(repeating: first.threadID, count: 2 * created)
-  let after = Array(repeating: second.threadID, count: 2 * created)
+  let before = Array(repeating: first.threadID, count: created)
+  let after = Array(repeating: second.threadID, count: created)
   #expect(threads.get() == before + after)
 
   await first.shutdown()
   await second.shutdown()
 }
 
-/// `async let` children, like task-group children, inherit the executor they
-/// were created under and follow a migration.
-@Test func asyncLetChildrenFollowMigration() async throws {
-  let first = DedicatedThreadExecutor(name: "tae-migrate-first")
-  let second = DedicatedThreadExecutor(name: "tae-migrate-second")
-  let executor = MigratingThreadExecutor(bound: first)
-  let gate = DispatchSemaphore(value: 0)
-  let running = DispatchSemaphore(value: 0)
-  let threads = TestBox<[ThreadID]>([])
-
-  try await withTaskExecutorPreference(executor) {
-    async let left = recordAcross(gate: gate, running: running, threads: threads)
-    async let right = recordAcross(gate: gate, running: running, threads: threads)
-    await waitForSignal(running)
-    await waitForSignal(running)
-
-    try await executor.migrate(to: second)
-    gate.signal()
-    gate.signal()
-    _ = await (left, right)
-  }
-
-  let observed = threads.get()
-  #expect(observed.count == 4)
-  #expect(observed.prefix(2).allSatisfy { $0 == first.threadID })
-  #expect(observed.suffix(2).allSatisfy { $0 == second.threadID })
-
-  await first.shutdown()
-  await second.shutdown()
-}
-
-/// Nested scopes do not strand work on the old thread: a task suspended
-/// inside an inner `withTaskExecutorPreference` scope resumes on the new
-/// bound thread, and so does everything up to the end of the outer scope.
-/// After the outer scope the task is back on the executor it had before.
-@Test func nestedScopesFollowMigration() async throws {
-  let first = DedicatedThreadExecutor(name: "tae-migrate-first")
-  let second = DedicatedThreadExecutor(name: "tae-migrate-second")
-  let executor = MigratingThreadExecutor(bound: first)
-  let threads = TestBox<[ThreadID]>([])
-  let gate = DispatchSemaphore(value: 0)
-  let inInner = DispatchSemaphore(value: 0)
-
-  let task = Task {
-    await withTaskExecutorPreference(executor) {
-      threads.with { $0.append(ThreadID.current) }
-      await withTaskExecutorPreference(executor) {
-        threads.with { $0.append(ThreadID.current) }
-        inInner.signal()
-        await waitForSignal(gate)
-        threads.with { $0.append(ThreadID.current) }
-      }
-      threads.with { $0.append(ThreadID.current) }
-      await Task.yield()
-      threads.with { $0.append(ThreadID.current) }
-    }
-    threads.with { $0.append(ThreadID.current) }
-  }
-  await waitForSignal(inInner)
-  try await executor.migrate(to: second)
-  gate.signal()
-  await task.value
-
-  // Outer start, inner start; inner resumed, inner left, yielded; scope left.
-  let observed = threads.get()
-  #expect(observed.count == 6)
-  #expect(observed.prefix(2).allSatisfy { $0 == first.threadID })
-  #expect(observed.dropFirst(2).prefix(3).allSatisfy { $0 == second.threadID })
-  let afterScope = observed.last
-  #expect(afterScope != first.threadID && afterScope != second.threadID)
-
-  await first.shutdown()
-  await second.shutdown()
-}
-
-/// An unstructured `Task` whose body needs neither the executor nor an
-/// actor inherits neither: Swift leaves it on the default executor, before
-/// and after a migration — whether created in a plain job under the
-/// executor's preference or from an actor method whose state it does not
-/// touch. Structured children, tasks that are actor jobs, or an explicit
-/// `withTaskExecutorPreference` are what follow the executor.
+/// A task that does not use actor state runs outside the bound executor.
 @Test func unstructuredTasksDoNotInheritTheExecutor() async throws {
   let first = DedicatedThreadExecutor(name: "tae-migrate-first")
   let second = DedicatedThreadExecutor(name: "tae-migrate-second")
@@ -594,11 +490,6 @@ private func sampleThreads(
 
   // Each task reports the thread it started on and shares nothing.
   var bystanders: [Task<ThreadID, Never>] = []
-  await withTaskExecutorPreference(executor) {
-    for _ in 0..<created {
-      bystanders.append(Task { ThreadID.current })
-    }
-  }
   for _ in 0..<created {
     bystanders.append(await counter.spawnBystander())
   }
@@ -608,7 +499,7 @@ private func sampleThreads(
   for bystander in bystanders {
     observed.append(await bystander.value)
   }
-  #expect(observed.count == 2 * created)
+  #expect(observed.count == created)
   #expect(observed.allSatisfy { $0 != first.threadID && $0 != second.threadID })
 
   await first.shutdown()
@@ -626,7 +517,7 @@ private func sampleThreads(
   let threads = TestBox<[ThreadID]>([])
   let racing = 200
 
-  let preCut = await withTaskExecutorPreference(executor) {
+  let preCut = await TestWorker(executor).run {
     ThreadID.current
   }
   #expect(preCut == first.threadID)
@@ -637,7 +528,7 @@ private func sampleThreads(
     await withTaskGroup(of: Void.self) { group in
       for _ in 0..<racing {
         group.addTask {
-          await withTaskExecutorPreference(executor) {
+          await TestWorker(executor).run {
             threads.with { $0.append(ThreadID.current) }
           }
         }
@@ -674,7 +565,7 @@ private func sampleThreads(
 
   // Another client of the old bound runs a job that holds its thread.
   Task {
-    await withTaskExecutorPreference(oldBound) {
+    await TestWorker(oldBound).run {
       held.signal()
       blockingWait(hold)
       order.with { $0.append("other client done") }
@@ -766,6 +657,46 @@ private func sampleThreads(
   await newBound.shutdown()
 }
 
+/// Hold the destination's entering job so the migration stays in flight
+/// while another client submits to the shared thread behind the barrier.
+@Test func sharedClientRunsBehindBarrierBeforeMigrationFinishes() async {
+  let shared = DedicatedThreadExecutor(name: "tae-shared")
+  let destination = ManualBound(name: "tae-destination")
+  let departing = MigratingThreadExecutor(bound: shared)
+  let staying = MigratingThreadExecutor(bound: shared)
+  let migrated = DispatchSemaphore(value: 0)
+  let otherRan = DispatchSemaphore(value: 0)
+
+  Task.detached {
+    defer { migrated.signal() }
+    do {
+      try await departing.migrate(to: destination)
+    } catch {
+      Issue.record(error)
+    }
+  }
+
+  // The old thread has run the barrier. Keep the entering job queued
+  // while the other client uses that thread independently.
+  if await waitForSignal(destination.received, timeout: 30, "entering job never arrived") {
+    Task.detached {
+      await TestWorker(staying).run {
+        #expect(ThreadID.current == shared.threadID)
+        otherRan.signal()
+      }
+    }
+    await waitForSignal(otherRan, timeout: 30, "shared client blocked by migration")
+  }
+
+  // Release the destination even on timeout before waiting for migration.
+  destination.permit()
+  await waitForSignal(migrated, timeout: 30, "migration did not finish")
+  #expect(departing.currentThreadID == destination.threadID)
+  #expect(staying.currentThreadID == shared.threadID)
+  await destination.stopAndJoin()
+  await shared.shutdown()
+}
+
 /// Bound executors are borrowed: one migrating executor leaving does not
 /// disturb another on the same bound executor, and two can converge on one.
 @Test func migrationLeavesTheOldBoundExecutorServing() async throws {
@@ -836,16 +767,11 @@ private func sampleThreads(
   }
 
   let preCut = Task {
-    await withTaskExecutorPreference(executor) {
+    await TestWorker(executor).run {
       order.with { $0.append("job") }
     }
   }
   await waitForSignal(oldBound.received)  // body job
-  oldBound.permit(1)
-  // Exiting the preference scope is itself a job on the preferred executor;
-  // the task's post-scope continuation then returns to the executor it had
-  // before the scope.
-  await waitForSignal(oldBound.received)  // scope-unwind job
   oldBound.permit(1)
   await preCut.value
 
@@ -1115,6 +1041,7 @@ private func sampleThreads(
   let executors: [any ThreadAffinityExecutor] = [first, executor]
 
   #expect(executors.map { $0.currentThreadID } == [first.threadID, first.threadID])
+  #expect(!executors.contains { $0 is any TaskExecutor })
 
   await first.shutdown()
 }

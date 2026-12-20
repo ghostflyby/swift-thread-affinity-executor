@@ -3,7 +3,7 @@
 //  ThreadAffinityExecutor
 //
 
-/// A `SerialExecutor` and `TaskExecutor` whose every accepted job is executed
+/// A `SerialExecutor` whose every accepted job is executed
 /// by one fixed OS thread for the executor's whole effective lifetime.
 ///
 /// The protocol deliberately leaves construction, thread ownership, queue
@@ -69,9 +69,6 @@ extension ThreadBoundExecutor {
   /// Runs a job on the calling thread. The executor's scheduling already
   /// guarantees the calling thread is the bound thread.
   func runJob(_ job: consuming UnownedJob) {
-    job.runSynchronously(
-      isolatedTo: asUnownedSerialExecutor(),
-      taskExecutor: asUnownedTaskExecutor()
-    )
+    job.runSynchronously(on: asUnownedSerialExecutor())
   }
 }

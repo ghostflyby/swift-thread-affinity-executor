@@ -17,7 +17,7 @@
 /// 2. **Ordered exchange** — when the current thread changes, everything
 ///    routed to the old thread has completed, and jobs keep their acceptance
 ///    order across the exchange.
-public protocol ThreadAffinityExecutor: SerialExecutor, TaskExecutor {
+public protocol ThreadAffinityExecutor: SerialExecutor {
   /// The OS thread this executor's jobs run on right now: a synchronous
   /// caller on it is isolated with respect to them.
   var currentThreadID: ThreadID { get }

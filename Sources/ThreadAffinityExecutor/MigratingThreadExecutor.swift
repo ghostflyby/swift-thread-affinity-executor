@@ -41,8 +41,8 @@ public enum MigrationError: Error, Sendable, Equatable {
 /// job starts. `currentThreadID` switches when the barrier has run, not
 /// when routing stops: until then jobs are still running on the old
 /// thread, so that is the current one although new jobs are already bound
-/// for the new. The release starts on the old bound thread and suspends
-/// while the entering notification is posted on the new one; the flush
+/// for the new. When changing threads, the release starts on the old thread
+/// and suspends while the new thread posts the entering notification. The flush
 /// resumes as a later job, so jobs queued behind the barrier may run in
 /// between.
 ///
@@ -59,9 +59,12 @@ public enum MigrationError: Error, Sendable, Equatable {
 /// NotificationCenter promises neither observer order nor a registration
 /// snapshot.
 ///
-/// **Bound executors are borrowed.** A bound executor may serve other
-/// clients before, during and after; a migration neither ends it nor
-/// changes how it runs. Ending it stays with its holder.
+/// **Sharing a bound executor.** Only this instance stages submissions.
+/// Other clients keep submitting to the old bound executor. Jobs it accepts
+/// before the barrier delay the switch. Jobs accepted after the barrier
+/// cannot overtake it, even at higher priority, but may run before the
+/// barrier resumes to flush staged jobs. The holder remains responsible
+/// for keeping both bound executors alive and servicing their queues.
 ///
 /// **Contract on the bound executors.** They must run jobs in acceptance
 /// order (the barrier is a job), keep running the jobs they accepted, and
@@ -82,7 +85,7 @@ public enum MigrationError: Error, Sendable, Equatable {
 /// stopped cannot run the entering-notification job, so the migration stays
 /// pending as well.
 ///
-/// The barrier always suspends between publishing and flushing, because the
+/// The barrier can suspend between publishing and flushing, because the
 /// entering notification is posted on the new bound. If the old bound stops
 /// in that window, the flush never resumes: the switch is published, the
 /// notifications were posted, the staged jobs stay staged and `migrate(to:)`
@@ -92,14 +95,8 @@ public enum MigrationError: Error, Sendable, Equatable {
 /// through its own `enqueue`, so they run as that executor; the
 /// thread-based `isIsolatingCurrentContext()` is what keeps synchronous
 /// isolation checks working for actors bound to the migrating executor.
-/// Work that names the migrating executor follows: a task suspended across
-/// the cut resumes on the new thread, and so do structured child tasks,
-/// nested `withTaskExecutorPreference` scopes and unstructured tasks whose
-/// body uses an actor bound to the executor. Any other unstructured `Task`
-/// stays on the default executor, as Swift defines for unstructured tasks;
-/// it needs an explicit `withTaskExecutorPreference`. Code after such a
-/// scope is no longer the executor's job: it continues on the executor the
-/// task had before the scope.
+/// An actor isolated to this executor resumes on the new thread after
+/// migration. Unisolated work has no such thread guarantee.
 public final class MigratingThreadExecutor: ThreadAffinityExecutor {
 
   /// Routing table under one lock. A job is accepted inside the lock, so
@@ -173,12 +170,12 @@ public final class MigratingThreadExecutor: ThreadAffinityExecutor {
     }
   }
 
-  /// Migrates to `newBound`. Returns once every job routed to the old bound
-  /// executor completed and the staged jobs were released, so jobs enqueued
-  /// after the return run on `newBound`'s thread.
+  /// Migrates to `newBound`. Returns once this instance's pre-cut jobs have
+  /// completed and its staged jobs have been submitted to the new bound
+  /// executor. Other clients may still have jobs on the old bound executor.
   ///
-  /// Safe to await from a task bound to this executor: the ceremony runs on
-  /// a detached task, and the caller resumes on the new thread.
+  /// An actor bound to this executor can await migration and resume on
+  /// the new thread. A detached task submits the barrier independently.
   ///
   /// The old bound executor's backlog bounds the duration from below, and
   /// the new bound's queue gates completion: the entering notification must
@@ -194,14 +191,29 @@ public final class MigratingThreadExecutor: ThreadAffinityExecutor {
       routing.staged = []
       return routing.target
     }
-    // The barrier has to be a real enqueue on the old bound executor. A
-    // detached task inherits neither actor isolation nor a task executor, so
-    // its hop to `oldBound` is exactly that enqueue.
+    // Only our routing is paused. Other clients can still enqueue on
+    // oldBound. Start outside actor isolation to force a fresh barrier
+    // whose position is determined by FIFO acceptance order, regardless
+    // of the priority of the task awaiting its value.
     await Task.detached {
-      await withTaskExecutorPreference(oldBound) {
-        await self.releaseStagedJobs(to: newBound)
-      }
+      await self.releaseStagedJobs(on: MigrationSite(oldBound), to: newBound)
     }.value
+  }
+
+  private actor MigrationSite {
+    nonisolated let bound: any ThreadBoundExecutor
+
+    init(_ bound: any ThreadBoundExecutor) {
+      self.bound = bound
+    }
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+      bound.asUnownedSerialExecutor()
+    }
+
+    func enter(_ executor: MigratingThreadExecutor, event: MigrationEvent) {
+      executor.postMigrationNotification(.enteringBoundThread, event: event)
+    }
   }
 
   /// Observes `notification` on `notificationCenter`, with this executor as
@@ -239,7 +251,9 @@ public final class MigratingThreadExecutor: ThreadAffinityExecutor {
   /// Runs on the old bound executor's thread once its barrier job is
   /// reached: every job routed there before routing stopped has completed,
   /// and none of this executor's jobs is running anywhere.
-  private func releaseStagedJobs(to newBound: any ThreadBoundExecutor) async {
+  private func releaseStagedJobs(
+    on oldSite: isolated MigrationSite, to newBound: any ThreadBoundExecutor
+  ) async {
     let nextGeneration = generation.wrappingAdd(1, ordering: .acquiringAndReleasing).newValue
     let event = MigrationEvent(
       generation: nextGeneration,
@@ -253,10 +267,8 @@ public final class MigratingThreadExecutor: ThreadAffinityExecutor {
     // The thread switches here.
     publishedThread.store(newBound.threadID.rawValue, ordering: .releasing)
 
-    // Entering: new thread, before the flush. Always hop; no observer count.
-    await withTaskExecutorPreference(newBound) {
-      self.postMigrationNotification(.enteringBoundThread, event: event)
-    }
+    // The entering notification must finish before staged jobs can run.
+    await MigrationSite(newBound).enter(self, event: event)
 
     // One critical section: take the whole staging set, hand it over, and
     // turn routing direct. A job arriving meanwhile waits for the lock and

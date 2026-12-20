@@ -15,6 +15,7 @@ import Testing
   @Test @MainActor func mainThreadExecutorIsMainBound() {
     let executor = mainThreadExecutor
     #expect(executor.threadID == ThreadID.current)
+    #expect(!(executor is any TaskExecutor))
     #expect(executor.isIsolatingCurrentContext() == true)
 
     if RunLoop.main.currentMode != nil {
@@ -46,7 +47,7 @@ import Testing
     let observed = TestBox<ThreadID?>(nil)
 
     _ = Task.detached {
-      await withTaskExecutorPreference(executor) {
+      await TestWorker(executor).run {
         observed.set(ThreadID.current)
         done.signal()
       }
