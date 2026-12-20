@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking change** — Removed `TaskExecutor` from `ThreadAffinityExecutor`
+  and all built-in executors. Bind an actor through `unownedExecutor` and
+  call its isolated methods instead of setting a task executor preference.
+  Only actor-isolated work follows a migration.
+
 ## [0.3.1] - 2026-11-28
 
 ### Changed

@@ -81,3 +81,20 @@ final class ThreadSafeCounter: Sendable {
     threads.with { _ = $0.insert(ThreadID.current) }
   }
 }
+
+/// Submit a synchronous operation through a real actor hop.
+actor TestWorker {
+  nonisolated let executor: any ThreadAffinityExecutor
+
+  init(_ executor: any ThreadAffinityExecutor) {
+    self.executor = executor
+  }
+
+  nonisolated var unownedExecutor: UnownedSerialExecutor {
+    executor.asUnownedSerialExecutor()
+  }
+
+  func run<Result: Sendable>(_ body: @Sendable () -> Result) -> Result {
+    body()
+  }
+}
